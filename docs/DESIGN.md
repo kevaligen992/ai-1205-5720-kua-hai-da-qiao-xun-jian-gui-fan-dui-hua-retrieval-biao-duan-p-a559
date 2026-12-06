@@ -36,11 +36,18 @@
 | 多字节混排与偏移映射保真 | 文本含全角单位 `１４．２％`、`㎜`、Emoji `⚠️` 及组合重音符 `e\u0301`；直觉处理易导致：先做 NFKC 归一化再切词导致原始文本 `[start, end)` 偏移错位 | 按码点簇映射 `norm_to_raw` 偏移表，保证每个归一化 Token 精确切片回原文 | `src/bridge_inspect_rag/cable_stay_resolver/stay_query_lexer.py:82` | `tests/test_cable_stay_resolver.py::TestCableStayResolver::test_nfkc_emoji_and_combining_marks_offset_alignment` |
 | 多路异构分数融合与位置纠偏 | BM25 与余弦相似度量纲不同直接相加，头部条文垄断排序；直觉处理易导致：某一路分值放大 100 倍即主导结果，冷门疲劳条文被压制 | Welford 单趟 Z-Score 标准化 + RRF 倒数秩融合 + IPS 逆倾向加权纠偏 | `src/bridge_inspect_rag/span_hybrid_retriever/span_retriever.py:213` | `tests/test_span_hybrid_retriever.py::TestSpanHybridRetriever::test_rrf_zscore_scale_invariance_100x_bm25` |
 | 版本与参数变更缓存自动失效 | 规程发布撤销或桥区 ACL 变更后下游索引与决策缓存仍返回陈旧结果；直觉处理易导致：仅写库不刷缓存或忽略配置哈希，导致新废止条文继续命中 | 账本提交后联动清空 `bridge_section_acl`、`manual_epoch_pruner` 与 `span_hybrid_retriever` 缓存并用 `epoch_hash + cfg_hash` 键控 | `src/bridge_inspect_rag/bridge_doc_ledger/service.py:51` | `tests/test_bridge_doc_ledger.py::TestBridgeDocLedger::test_publish_and_acl_update_propagate_cache_invalidation` |
+| 旧回执处置等级/引文被篡改 | 交班复核时旧回执的 severity 或引文偏移被库外改动；直觉处理易导致：仅校验结构完整即放行，或摘要失配后无法定位被改区域 | 整单 SHA-256 严格重算 + 五个分节摘要（acl/epoch/retrieval/disposition/citations）定位 `DISPOSITION_TAMPERED`/`CITATION_TAMPERED`，阻断交班 | `src/bridge_inspect_rag/inspect_rag_receipt/rag_receipt.py` | `tests/test_handover_reconcile.py::test_disposition_level_tamper_is_detected_and_blocked` |
+| 权限收回后回查旧回执越权泄露 | 工程师标段权限被收回后仍可通过旧回执看到引文原文；直觉处理易导致：复用回执固化的旧授权直接返回原文 | 回查时按回查人当前身份与现行 ACL 重裁决，越权标段引文替换为 `[REDACTED]` 仅保留偏移/标识 | `src/bridge_inspect_rag/inspect_rag_receipt/rag_receipt.py::redact_receipt_for_review` | `tests/test_handover_e2e.py::test_acl_revocation_redacts_old_receipt_citation_text_on_review` |
+| 同次巡检重试覆盖原回执 | 重试以相同主键 `INSERT OR REPLACE` 覆盖首份回执；直觉处理易导致：改查其他时点后无法同时保留两份处置依据 | 回执改追加式 `(receipt_id, attempt_no)` 复合主键，按 `trace_id` 单调分配 attempt，永不覆盖 | `src/bridge_inspect_rag/core/bridge_sqlite.py` | `tests/test_handover_reconcile.py::test_retry_appends_attempt_without_overwriting` |
+| 同批异常引文连带核验 | 异常处置的引文被同批其他处置共用却各自独立放行；直觉处理易导致：把缺依据处置当作已核实 | 建 `clause_id -> 采用回执集合` 索引，异常引文传播 `BATCH_CITATION_SUSPICION`，缺依据处置强制阻断并裁定整批交班状态 | `src/bridge_inspect_rag/inspect_rag_receipt/rag_receipt.py::reconcile_stored_receipts` | `tests/test_handover_reconcile.py::test_shared_citation_propagates_suspicion_across_batch` |
 
 ## 4. 核心不变式与一致性约束
 
 - 数值参考基线：极值 Logits `[500.0, 498.5, -500.0, 0.0]` 下 `stable_logsumexp` 相对 `Decimal(prec=80)` 参考基线绝对误差 `< 1e-6`。
-- 废止零泄露不变量：所有已废止或未到生效时点的条文在检索前即被 M3 剪枝，M7 对账核验 `abolished_citation_leaks == []`。
+- 废止零泄露不变量：所有已废止或未到生效时点的条文在检索前即被 M3 剪枝，M7 对账核验 `abolished_citation_leaks == []`，任何命中均将该回执与整批裁定为 `HANDOVER_BLOCKED`。
+- 回执防篡改与交班裁定不变量：对账对每条回执严格重算整单与分节 SHA-256，处置等级或引文改动必被定位；存在任一阻断类发现（篡改、偏移漂移、条文缺失、废止泄露、同批嫌疑）时 `handover_status` 不得为 `HANDOVER_READY`。
+- 追加式回执不变量：同 `trace_id` 的重试只新增 attempt，`list_inspection_attempts` 能取回全部历史 attempt，原 attempt 的 severity/引文不被后续重试改写。
+- 回查脱敏不变量：权限收回后回查旧回执，越权标段引文原文零返回（仅偏移与标识），最近回执列表不携带任何 `clause_excerpt`。
 - 幂等与缓存一致性：相同输入与相同账本版本下，处置单编号 `work_order_id` 完全一致且二次命中缓存；任一账本或温度变更立即失效对应缓存键。
 
 ## 5. 运行边界与非目标范围

@@ -14,7 +14,7 @@
 | `混合跨度检索校准` | 对授权且现行条文执行 BM25 + 哈希语义 Z-Score/RRF 融合、LogSumExp 稳定化与 OOD 拒识 | `src/bridge_inspect_rag/span_hybrid_retriever/span_retriever.py` `src/bridge_inspect_rag/span_hybrid_retriever/contracts.py` `src/bridge_inspect_rag/span_hybrid_retriever/service.py` | `tests/test_span_hybrid_retriever.py` |
 | `病害引文核验出单` | 校验查询偏移与条文引文区间完全吻合，并依据告警/危急阈值生成处置单 | `src/bridge_inspect_rag/defect_cite_verifier/cite_verifier.py` `src/bridge_inspect_rag/defect_cite_verifier/contracts.py` `src/bridge_inspect_rag/defect_cite_verifier/service.py` | `tests/test_defect_cite_verifier.py` |
 | `规程版本账本传播` | 基于 SQLite WAL 乐观锁发布/废止规程或变更 ACL，并联动失效 M2/M3/M4 缓存 | `src/bridge_inspect_rag/bridge_doc_ledger/doc_epoch_wal.py` `src/bridge_inspect_rag/bridge_doc_ledger/contracts.py` `src/bridge_inspect_rag/bridge_doc_ledger/service.py` | `tests/test_bridge_doc_ledger.py` |
-| `巡检审计回执对账` | 持久化防篡改 SHA-256 巡检回执、账本事件日志并核验零废止条文泄露 | `src/bridge_inspect_rag/inspect_rag_receipt/rag_receipt.py` `src/bridge_inspect_rag/inspect_rag_receipt/contracts.py` `src/bridge_inspect_rag/inspect_rag_receipt/service.py` | `tests/test_inspect_rag_receipt.py` |
+| `巡检审计回执对账` | 追加式防篡改 SHA-256 巡检回执（含分节摘要）、引文回查核验、权限收回脱敏、同批引文传播与交班裁定 | `src/bridge_inspect_rag/inspect_rag_receipt/rag_receipt.py` `src/bridge_inspect_rag/inspect_rag_receipt/contracts.py` `src/bridge_inspect_rag/inspect_rag_receipt/service.py` | `tests/test_inspect_rag_receipt.py` |
 
 ## 关键工程约束与不变量
 

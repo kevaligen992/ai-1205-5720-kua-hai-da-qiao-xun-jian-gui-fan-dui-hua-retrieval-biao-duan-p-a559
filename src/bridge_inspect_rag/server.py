@@ -8,7 +8,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 from bridge_inspect_rag.core import BridgeRagError, StaleVersionError
 from bridge_inspect_rag.pipeline import BridgeInspectionPipeline
@@ -17,8 +17,10 @@ REGISTERED_ROUTES: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL epoch check"},
     {"method": "GET", "path": "/routes", "summary": "List registered JSON endpoints"},
     {"method": "GET", "path": "/api/v1/bridge/state", "summary": "Inspect manual/ACL epoch versions and cache stats"},
-    {"method": "GET", "path": "/api/v1/bridge/receipts", "summary": "List recent disposition audit receipts"},
-    {"method": "GET", "path": "/api/v1/bridge/reconcile", "summary": "Reconcile receipt digests and check anti-leak invariants"},
+    {"method": "GET", "path": "/api/v1/bridge/receipts", "summary": "List recent disposition audit receipts (citation text stripped)"},
+    {"method": "GET", "path": "/api/v1/bridge/reconcile", "summary": "Reconcile receipts, verify citations, and rule shift-handover usability"},
+    {"method": "GET", "path": "/api/v1/bridge/receipts/review", "summary": "Re-open a receipt under current ACL; citation text beyond scope is redacted"},
+    {"method": "GET", "path": "/api/v1/bridge/receipts/attempts", "summary": "List all retained attempts for one inspection trace_id"},
     {"method": "POST", "path": "/api/v1/bridge/ask", "summary": "Run multi-turn inspection RAG and issue disposition work-order"},
     {"method": "POST", "path": "/api/v1/bridge/ledger/publish", "summary": "Publish manual clauses with optimistic version lock"},
     {"method": "POST", "path": "/api/v1/bridge/ledger/revoke", "summary": "Revoke/abolish a manual clause and invalidate caches"},
@@ -42,7 +44,9 @@ class BridgeRagHttpApp:
         )
 
     def dispatch(self, method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
-        clean_path = urlparse(path).path.rstrip("/") or "/"
+        parsed = urlparse(path)
+        clean_path = parsed.path.rstrip("/") or "/"
+        query_params = parse_qs(parsed.query)
         verb = method.upper()
         body = payload or {}
 
@@ -68,8 +72,43 @@ class BridgeRagHttpApp:
                 }
             if verb == "GET" and clean_path == "/api/v1/bridge/receipts":
                 return HTTPStatus.OK, {"receipts": self.pipeline.receipts.list_recent_receipts(limit=20)}
+            if verb == "GET" and clean_path == "/api/v1/bridge/receipts/attempts":
+                trace_id = query_params.get("trace_id", [""])[0]
+                if not trace_id:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "error": "INVALID_REQUEST",
+                        "message": "Query parameter 'trace_id' is required.",
+                    }
+                return HTTPStatus.OK, {
+                    "trace_id": trace_id,
+                    "attempts": self.pipeline.receipts.list_inspection_attempts(trace_id),
+                }
+            if verb == "GET" and clean_path == "/api/v1/bridge/receipts/review":
+                receipt_id = query_params.get("receipt_id", [""])[0]
+                engineer_id = query_params.get("engineer_id", [""])[0]
+                role = query_params.get("role", ["section_inspector"])[0]
+                if not receipt_id or not engineer_id:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "error": "INVALID_REQUEST",
+                        "message": "Query parameters 'receipt_id' and 'engineer_id' are required.",
+                    }
+                attempt_raw = query_params.get("attempt_no", [""])[0]
+                attempt_no = int(attempt_raw) if attempt_raw else None
+                sections = query_params.get("section", []) or []
+                lots = query_params.get("lot", []) or []
+                safe_receipt = self.pipeline.review_receipt(
+                    receipt_id=receipt_id,
+                    engineer={
+                        "engineer_id": engineer_id,
+                        "role": role,
+                        "assigned_sections": sections,
+                        "assigned_lots": lots,
+                    },
+                    attempt_no=attempt_no,
+                )
+                return HTTPStatus.OK, safe_receipt
             if verb == "GET" and clean_path == "/api/v1/bridge/reconcile":
-                return HTTPStatus.OK, self.pipeline.receipts.reconcile_receipts().to_dict()
+                return HTTPStatus.OK, self.pipeline.reconcile()
 
             if verb == "POST" and clean_path == "/api/v1/bridge/ask":
                 turns = body.get("turns")

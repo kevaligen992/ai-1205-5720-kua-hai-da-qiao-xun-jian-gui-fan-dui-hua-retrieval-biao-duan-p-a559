@@ -11,7 +11,9 @@ from bridge_inspect_rag.bridge_doc_ledger import BridgeDocLedgerService, LedgerM
 from bridge_inspect_rag.bridge_section_acl import BridgeSectionAclService, EngineerIdentity
 from bridge_inspect_rag.cable_stay_resolver import CableStayResolverService, QueryTurn
 from bridge_inspect_rag.core import (
+    BridgeRagError,
     BridgeSQLiteStore,
+    ReasonCode,
     StaleVersionError,
     compute_config_hash,
     load_policy_config,
@@ -141,6 +143,52 @@ class BridgeInspectionPipeline:
             work_order=work_order,
         )
 
+    def reconcile(self, limit: int = 100) -> dict[str, Any]:
+        """Run shift-handover reconciliation with citation re-grounding over the live clause corpus."""
+        return self.receipts.reconcile_receipts(
+            clauses=self.store.list_manual_clauses(), limit=limit
+        ).to_dict()
+
+    def review_receipt(
+        self,
+        receipt_id: str,
+        engineer: EngineerIdentity | dict[str, Any],
+        attempt_no: int | None = None,
+        as_of_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-open a stored receipt under the reviewer's *current* section/lot authorization.
+
+        Citation source text beyond current ACL is redacted; grounding offsets and identifiers remain.
+        """
+        row = self.store.get_receipt_attempt(receipt_id, attempt_no=attempt_no)
+        if row is None:
+            raise BridgeRagError(
+                ReasonCode.RECEIPT_NOT_FOUND.value,
+                f"Receipt {receipt_id} does not exist or has no attempt {attempt_no}.",
+                {"receipt_id": receipt_id, "attempt_no": attempt_no},
+            )
+        payload = row["payload"]
+        review_as_of = as_of_iso or str(payload.get("as_of_iso", ""))
+        raw_rules = self.store.list_acl_rules()
+        candidate_targets = sorted(
+            {
+                (
+                    str(cite.get("section_code", "*")),
+                    str(cite.get("contract_lot", "*")),
+                )
+                for cite in (payload.get("work_order") or {}).get("grounded_citations", [])
+            }
+        ) or [("*", "*")]
+        snap = self.ledger.snapshot_state()
+        acl_decision = self.acl.evaluate_access(
+            identity=engineer,
+            rules=raw_rules,
+            candidate_targets=candidate_targets,
+            acl_epoch_hash=snap.acl_epoch_hash,
+            as_of_iso=review_as_of,
+        )
+        return self.receipts.review_receipt(receipt_id, acl_decision, attempt_no=attempt_no)
+
     def publish_clauses(
         self,
         expected_version: int,
@@ -190,7 +238,7 @@ class BridgeInspectionPipeline:
         base = Path(data_dir) if data_dir is not None else self.data_dir
         dialog_file = base / "engineer_dialog_cases.json"
         if not dialog_file.is_file():
-            return {"cases": [], "reconcile": self.receipts.reconcile_receipts().to_dict()}
+            return {"cases": [], "reconcile": self.reconcile()}
 
         payload = json.loads(dialog_file.read_text(encoding="utf-8"))
         results: list[dict[str, Any]] = []
@@ -218,7 +266,7 @@ class BridgeInspectionPipeline:
             "state": self.ledger.snapshot_state().to_dict(),
             "cases_run": len(results),
             "results": results,
-            "reconcile": self.receipts.reconcile_receipts().to_dict(),
+            "reconcile": self.reconcile(),
         }
 
     def run_degraded_suite(self) -> dict[str, Any]:
@@ -299,5 +347,5 @@ class BridgeInspectionPipeline:
             "ood_verdict": r_ood.verdict,
             "ood_reason_code": r_ood.reason_code,
             "acl_mutation_invalidated": mut.invalidated_caches,
-            "reconcile": self.receipts.reconcile_receipts().to_dict(),
+            "reconcile": self.reconcile(),
         }

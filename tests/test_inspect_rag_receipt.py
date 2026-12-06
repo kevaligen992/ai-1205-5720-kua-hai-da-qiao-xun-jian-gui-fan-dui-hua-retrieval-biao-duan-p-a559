@@ -75,7 +75,7 @@ class TestInspectRagReceipt(unittest.TestCase):
     def test_reconcile_flags_abolished_citation_leak_if_injected(self) -> None:
         receipt, _ = self._record_sample("TRC-LEAK", cite_clause_id="MC-V1", pruned_ids=["MC-V1"])
         rec = self.service.reconcile_receipts()
-        self.assertIn(f"{receipt.receipt_id}:MC-V1", rec.abolished_citation_leaks)
+        self.assertIn(f"{receipt.receipt_id}#attempt-1:MC-V1", rec.abolished_citation_leaks)
 
     def test_ledger_audit_events_recorded_in_order(self) -> None:
         r1 = self.service.record_ledger_audit("PUBLISH", "manual_epoch", 0, 1, "h1", ["manual_epoch_pruner"])

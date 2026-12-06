@@ -64,3 +64,38 @@
 | `OOD_REJECTED` | 分布外查询或低相关性触发能量拒识 | `REJECTED` |
 | `CITATION_UNGROUNDED` | 引文切片无法回溯原文或偏移错位 | `REJECTED` |
 | `STALE_VERSION_CONFLICT` | 账本提交携带过期版本号 | 回滚并拒绝 |
+| `RECEIPT_DIGEST_TAMPERED` | 回执整单 SHA-256 摘要重算不一致（含分节定位） | 对账阻断交班 |
+| `DISPOSITION_TAMPERED` | 处置等级/ verdict / work_order 分节摘要失配 | 对账阻断交班 |
+| `CITATION_TAMPERED` | 引文列表分节摘要失配（引文被改动） | 对账阻断交班 |
+| `CITATION_SPAN_DRIFT` | 引文偏移在现行语料中无法回溯到原文窗口 | 对账阻断交班 |
+| `CITATION_TARGET_DRIFT` | 引文的桥区/标段/版本与现行条文不一致 | 对账阻断交班 |
+| `CITATION_CLAUSE_MISSING` | 引文指向的条文已不在现行语料，缺依据不得判已核实 | 对账阻断交班 |
+| `ABOLISHED_CITATION_LEAK` | 引文命中回执自身记录的已剪枝（废止/未生效）条文 | 对账阻断交班 |
+| `BATCH_CITATION_SUSPICION` | 同批（trace_id）异常处置采用的引文被本处置共用，需继续核对 | 对账阻断交班 |
+| `CITATION_EXCERPT_REDACTED` | 回查人当前标段权限已收回，引文原文被脱敏（仅留偏移/标识） | 回查脱敏，不判异常 |
+| `RECEIPT_NOT_FOUND` | 回查的回执或 attempt 不存在 | HTTP 422 |
+
+## 4. 交班对账与引文核验契约
+
+### 4.1 追加式回执与防篡改摘要
+
+- 回执以 `(receipt_id, attempt_no)` 复合主键追加写入 `audit_receipt_attempts`，同一次巡检（同 `trace_id`）重试只追加新 attempt，绝不覆盖、不删除原回执；`attempt_no` 由库内 `MAX(attempt_no)+1` 单调分配。
+- 旧版单行表 `audit_receipts` 在初始化时一次性迁移为 attempt 1，迁移幂等（`INSERT OR IGNORE` + 迁移后清空旧表）。
+- 整单摘要 `receipt_digest` 对除 `receipt_digest`、`_body_digest` 外的全部规范字段重算 SHA-256；对账严格比对，不再以“结构完整”作为兜底通过。
+- 另存 `section_digests`（acl/epoch/retrieval/disposition/citations 五个分节摘要），摘要失配时定位到具体被改动的分节：处置等级变动 → `DISPOSITION_TAMPERED`，引文变动 → `CITATION_TAMPERED`。
+
+### 4.2 引文回查核验（检索引文核验结论）
+
+- 对账对每条 `grounded_citation` 输出 `CitationVerification`：`GROUNDED/UNGROUNDED`、原因码、字符偏移与条文标识；结论对象不含任何条文原文。
+- 回查依据现行语料重验：偏移须落在条文原文内且落在引文窗口内（`CITATION_SPAN_DRIFT`），桥区/标段/版本须一致（`CITATION_TARGET_DRIFT`），条文须仍存在（`CITATION_CLAUSE_MISSING`），且不得命中本回执 `pruned_clause_ids`（`ABOLISHED_CITATION_LEAK`）。
+
+### 4.3 标段权限收回后的回查脱敏
+
+- 回查入口 `GET /api/v1/bridge/receipts/review` 用回查人**当前**身份与现行 ACL 重新裁决（非复用回执固化的旧授权）。
+- 对当前授权不再覆盖的桥区/标段，引文 `clause_excerpt` 替换为 `[REDACTED:SECTION_PERMISSION_REVOKED]` 并标记 `CITATION_EXCERPT_REDACTED`，保留 `clause_id`、版本、`[start,end)` 偏移用于审计；最近回执列表统一剥离引文原文。
+
+### 4.4 同批引文传播与交班裁定
+
+- 以 `trace_id` 为巡检批次，构建 `clause_id -> 采用该引文的回执 attempt 集合` 索引。
+- 当某条异常回执（存在阻断类发现）的引文被同批其他处置采用时，对这些处置追加 `BATCH_CITATION_SUSPICION` 并要求继续核对；缺依据（`CITATION_CLAUSE_MISSING` 等）的处置一律不得记为已核实。
+- 系统对每个回执 attempt 与整批分别裁定 `HANDOVER_READY` / `HANDOVER_BLOCKED`：任一回执命中 `BLOCKING_FINDINGS`，整批 `handover_status = HANDOVER_BLOCKED`。

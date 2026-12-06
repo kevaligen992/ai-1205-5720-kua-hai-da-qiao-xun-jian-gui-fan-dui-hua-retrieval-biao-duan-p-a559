@@ -71,7 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "pruner": pipeline.pruner.cache_stats(),
                     "retriever": pipeline.retriever.cache_stats(),
                 },
-                "reconcile": pipeline.receipts.reconcile_receipts().to_dict(),
+                "reconcile": pipeline.reconcile(),
             }
         elif args.command == "ask":
             receipt = pipeline.ask_inspection(

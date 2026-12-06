@@ -63,6 +63,16 @@ class ReasonCode(str, Enum):
     STALE_VERSION_CONFLICT = "STALE_VERSION_CONFLICT"
     CITATION_UNGROUNDED = "CITATION_UNGROUNDED"
     CACHE_INVALIDATED = "CACHE_INVALIDATED"
+    RECEIPT_DIGEST_TAMPERED = "RECEIPT_DIGEST_TAMPERED"
+    DISPOSITION_TAMPERED = "DISPOSITION_TAMPERED"
+    CITATION_TAMPERED = "CITATION_TAMPERED"
+    CITATION_SPAN_DRIFT = "CITATION_SPAN_DRIFT"
+    CITATION_TARGET_DRIFT = "CITATION_TARGET_DRIFT"
+    CITATION_CLAUSE_MISSING = "CITATION_CLAUSE_MISSING"
+    ABOLISHED_CITATION_LEAK = "ABOLISHED_CITATION_LEAK"
+    BATCH_CITATION_SUSPICION = "BATCH_CITATION_SUSPICION"
+    CITATION_EXCERPT_REDACTED = "CITATION_EXCERPT_REDACTED"
+    RECEIPT_NOT_FOUND = "RECEIPT_NOT_FOUND"
 
 
 class BridgeRagError(Exception):
@@ -243,7 +253,35 @@ class BridgeSQLiteStore:
                     epoch_hash TEXT NOT NULL,
                     receipt_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS audit_receipt_attempts (
+                    receipt_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    trace_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    epoch_hash TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    PRIMARY KEY (receipt_id, attempt_no)
+                );
+                CREATE INDEX IF NOT EXISTS idx_receipt_attempts_trace
+                    ON audit_receipt_attempts(trace_id);
                 """
+            )
+            self._migrate_legacy_receipts(conn)
+
+    def _migrate_legacy_receipts(self, conn: sqlite3.Connection) -> None:
+        """One-time migration of legacy single-row receipts into append-only attempt 1."""
+        migrated = conn.execute(
+            "INSERT OR IGNORE INTO audit_receipt_attempts "
+            "(receipt_id, attempt_no, trace_id, created_at, verdict, epoch_hash, receipt_json) "
+            "SELECT receipt_id, 1, trace_id, created_at, verdict, epoch_hash, receipt_json "
+            "FROM audit_receipts ar "
+            "WHERE NOT EXISTS (SELECT 1 FROM audit_receipt_attempts a WHERE a.receipt_id = ar.receipt_id)"
+        ).rowcount
+        if migrated:
+            conn.execute(
+                "DELETE FROM audit_receipts WHERE receipt_id IN "
+                "(SELECT receipt_id FROM audit_receipt_attempts WHERE attempt_no = 1)"
             )
 
     def get_epoch_state(self, domain_key: str) -> dict[str, Any]:
@@ -302,16 +340,26 @@ class BridgeSQLiteStore:
             for r in rows
         ]
 
-    def save_receipt(self, receipt_id: str, trace_id: str, verdict: str, epoch_hash: str, payload: dict[str, Any]) -> None:
+    def save_receipt_attempt(
+        self,
+        receipt_id: str,
+        attempt_no: int,
+        trace_id: str,
+        verdict: str,
+        epoch_hash: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Append an immutable receipt attempt. Never overwrites a prior attempt of the same inspection."""
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 conn.execute(
-                    "INSERT OR REPLACE INTO audit_receipts "
-                    "(receipt_id, trace_id, created_at, verdict, epoch_hash, receipt_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO audit_receipt_attempts "
+                    "(receipt_id, attempt_no, trace_id, created_at, verdict, epoch_hash, receipt_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         receipt_id,
+                        attempt_no,
                         trace_id,
                         utc_now_iso(),
                         verdict,
@@ -324,10 +372,117 @@ class BridgeSQLiteStore:
                 conn.execute("ROLLBACK;")
                 raise
 
+    def next_receipt_attempt(self, trace_id: str) -> int:
+        """Return the next 1-based attempt number for a given inspection batch (trace_id)."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(attempt_no), 0) AS max_attempt "
+                "FROM audit_receipt_attempts WHERE trace_id = ?",
+                (trace_id,),
+            ).fetchone()
+        return int(row["max_attempt"]) + 1
+
     def list_receipts(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT receipt_json FROM audit_receipts ORDER BY created_at DESC LIMIT ?",
+                "SELECT receipt_json FROM audit_receipt_attempts "
+                "ORDER BY created_at DESC, receipt_id DESC, attempt_no DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [json.loads(r["receipt_json"]) for r in rows]
+
+    def list_receipt_rows(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return all persisted receipt attempts (newest first) for reconciliation."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT receipt_id, attempt_no, trace_id, created_at, verdict, epoch_hash, receipt_json "
+                "FROM audit_receipt_attempts "
+                "ORDER BY created_at DESC, receipt_id DESC, attempt_no DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "receipt_id": r["receipt_id"],
+                "attempt_no": int(r["attempt_no"]),
+                "trace_id": r["trace_id"],
+                "created_at": r["created_at"],
+                "verdict": r["verdict"],
+                "epoch_hash": r["epoch_hash"],
+                "payload": json.loads(r["receipt_json"]),
+            }
+            for r in rows
+        ]
+
+    def get_receipt_attempt(self, receipt_id: str, attempt_no: int | None = None) -> dict[str, Any] | None:
+        """Fetch one receipt attempt; default to the latest attempt of the given receipt_id."""
+        with self.connect() as conn:
+            if attempt_no is None:
+                row = conn.execute(
+                    "SELECT receipt_id, attempt_no, trace_id, created_at, verdict, epoch_hash, receipt_json "
+                    "FROM audit_receipt_attempts WHERE receipt_id = ? "
+                    "ORDER BY attempt_no DESC LIMIT 1",
+                    (receipt_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT receipt_id, attempt_no, trace_id, created_at, verdict, epoch_hash, receipt_json "
+                    "FROM audit_receipt_attempts WHERE receipt_id = ? AND attempt_no = ?",
+                    (receipt_id, attempt_no),
+                ).fetchone()
+        if row is None:
+            return None
+        return {
+            "receipt_id": row["receipt_id"],
+            "attempt_no": int(row["attempt_no"]),
+            "trace_id": row["trace_id"],
+            "created_at": row["created_at"],
+            "verdict": row["verdict"],
+            "epoch_hash": row["epoch_hash"],
+            "payload": json.loads(row["receipt_json"]),
+        }
+
+    def overwrite_receipt_payload_for_tamper_test(
+        self, receipt_id: str, attempt_no: int, payload: dict[str, Any]
+    ) -> None:
+        """Test-only hook simulating out-of-band tampering of persisted receipt JSON.
+
+        The normal write path (save_receipt_attempt) is append-only and never updates an existing
+        attempt row, so integrity tests use this to model an attacker editing storage directly.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    "UPDATE audit_receipt_attempts SET receipt_json = ? "
+                    "WHERE receipt_id = ? AND attempt_no = ?",
+                    (
+                        json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                        receipt_id,
+                        attempt_no,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def list_receipts_by_trace(self, trace_id: str) -> list[dict[str, Any]]:
+        """Return every retained attempt of one inspection batch, ordered by attempt."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT receipt_id, attempt_no, trace_id, created_at, verdict, epoch_hash, receipt_json "
+                "FROM audit_receipt_attempts WHERE trace_id = ? ORDER BY attempt_no ASC",
+                (trace_id,),
+            ).fetchall()
+        return [
+            {
+                "receipt_id": r["receipt_id"],
+                "attempt_no": int(r["attempt_no"]),
+                "trace_id": r["trace_id"],
+                "created_at": r["created_at"],
+                "verdict": r["verdict"],
+                "epoch_hash": r["epoch_hash"],
+                "payload": json.loads(r["receipt_json"]),
+            }
+            for r in rows
+        ]

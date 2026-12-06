@@ -34,8 +34,10 @@ PYTHONPATH=src python3 -m bridge_inspect_rag.server --host 0.0.0.0 --port 8000
 - `GET /healthz`：服务存活与账本版本号状态
 - `GET /routes`：路由索引
 - `GET /api/v1/bridge/state`：规程/ACL 账本版本与各模块缓存统计
-- `GET /api/v1/bridge/receipts`：最近巡检处置回执列表
-- `GET /api/v1/bridge/reconcile`：回执摘要与废止条文零泄露对账
+- `GET /api/v1/bridge/receipts`：最近巡检处置回执列表（已剥离引文原文）
+- `GET /api/v1/bridge/receipts/attempts?trace_id=`：同一次巡检保留的全部回执 attempt（重试不覆盖）
+- `GET /api/v1/bridge/receipts/review?receipt_id=&engineer_id=&role=&section=&lot=`：按回查人当前权限重开旧回执，越权标段引文原文脱敏
+- `GET /api/v1/bridge/reconcile`：引文回查核验、篡改定位、同批传播与 `HANDOVER_READY/BLOCKED` 交班裁定
 - `POST /api/v1/bridge/ask`：多轮对话巡检检索与养护处置单签发
 - `POST /api/v1/bridge/ledger/publish`：乐观锁发布新规程条文
 - `POST /api/v1/bridge/ledger/revoke`：乐观锁废止条文并失效缓存
